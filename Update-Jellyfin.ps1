@@ -198,6 +198,7 @@ enum ExitCode {
     InstallFailed      = 6
     RollbackPerformed  = 7
     HealthCheckFailed  = 8
+    RollbackFailed     = 9
     UnhandledError     = 99
 }
 
@@ -777,10 +778,10 @@ function Restore-FromBackup {
         return $false
     }
 
-    # Make sure service is stopped before rollback
-    $null = Stop-JellyfinService
-
     try {
+        # Make sure service is stopped before rollback
+        $null = Stop-JellyfinService
+
         $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
         $robocopyArgs = @(
             $BackupDir
@@ -996,11 +997,14 @@ function Invoke-JellyfinUpdate {
     $tempDir = $null
     $installedVersion = $null
     $release = $null
+    $lockAcquired = $false
 
     try {
         # -- Lock --
-        if (-not (Enter-UpdateLock)) {
-            return [int][ExitCode]::ConcurrentRun
+        $lockAcquired = Enter-UpdateLock
+        if (-not $lockAcquired) {
+            $exitCode = [ExitCode]::ConcurrentRun
+            return [int]$exitCode
         }
 
         # -- Pre-flight --
@@ -1056,24 +1060,24 @@ function Invoke-JellyfinUpdate {
         # -- Extract & install --
         if (-not (Install-JellyfinUpdate -ZipPath $download.ZipPath)) {
             Write-UpdateLog 'Installation failed, initiating rollback...' -Level ERROR
-            Restore-FromBackup -BackupDir $backupDir
-            $exitCode = [ExitCode]::RollbackPerformed
+            $restored = Restore-FromBackup -BackupDir $backupDir
+            $exitCode = if ($restored) { [ExitCode]::RollbackPerformed } else { [ExitCode]::RollbackFailed }
             return [int]$exitCode
         }
 
         # -- Start service --
         if (-not (Start-JellyfinService)) {
             Write-UpdateLog 'Service failed to start after update, initiating rollback...' -Level ERROR
-            Restore-FromBackup -BackupDir $backupDir
-            $exitCode = [ExitCode]::RollbackPerformed
+            $restored = Restore-FromBackup -BackupDir $backupDir
+            $exitCode = if ($restored) { [ExitCode]::RollbackPerformed } else { [ExitCode]::RollbackFailed }
             return [int]$exitCode
         }
 
         # -- Health check --
         if (-not (Test-JellyfinHealth)) {
             Write-UpdateLog 'Health check failed after update, initiating rollback...' -Level ERROR
-            Restore-FromBackup -BackupDir $backupDir
-            $exitCode = [ExitCode]::RollbackPerformed
+            $restored = Restore-FromBackup -BackupDir $backupDir
+            $exitCode = if ($restored) { [ExitCode]::RollbackPerformed } else { [ExitCode]::RollbackFailed }
             return [int]$exitCode
         }
 
@@ -1101,8 +1105,8 @@ function Invoke-JellyfinUpdate {
 
         if ($backupDir -and (Test-Path $backupDir)) {
             Write-UpdateLog 'Attempting emergency rollback...' -Level WARN
-            Restore-FromBackup -BackupDir $backupDir
-            $exitCode = [ExitCode]::RollbackPerformed
+            $restored = Restore-FromBackup -BackupDir $backupDir
+            $exitCode = if ($restored) { [ExitCode]::RollbackPerformed } else { [ExitCode]::RollbackFailed }
         }
         else {
             $exitCode = [ExitCode]::UnhandledError
@@ -1116,7 +1120,10 @@ function Invoke-JellyfinUpdate {
             Write-UpdateLog "Cleaned up temp directory: $tempDir"
         }
 
-        Exit-UpdateLock
+        # A refused run must not delete the lock of the run that holds it
+        if ($lockAcquired) {
+            Exit-UpdateLock
+        }
 
         # -- Send failure/rollback notifications --
         if ($exitCode -eq [ExitCode]::RollbackPerformed) {
@@ -1126,6 +1133,17 @@ function Invoke-JellyfinUpdate {
                     "<b>$env:COMPUTERNAME</b> update failed and was rolled back" +
                     "<br><b>Installed:</b> $(if ($installedVersion) { $installedVersion } else { 'unknown' })" +
                     "<br><b>Target:</b> $(if ($release) { $release.Version } else { 'unknown' })" +
+                    "<br>Check logs: <b>$Script:LogFile</b>"
+                )
+        }
+        elseif ($exitCode -eq [ExitCode]::RollbackFailed) {
+            Send-PushoverNotification -Type 'Failed' `
+                -Title 'Jellyfin rollback FAILED' `
+                -Message (
+                    "<b>$env:COMPUTERNAME</b> update failed and the rollback did not complete. Jellyfin may be down, <b>check it manually</b>" +
+                    "<br><b>Previous:</b> $(if ($installedVersion) { $installedVersion } else { 'unknown' })" +
+                    "<br><b>Target:</b> $(if ($release) { $release.Version } else { 'unknown' })" +
+                    "<br><b>Backup:</b> $backupDir" +
                     "<br>Check logs: <b>$Script:LogFile</b>"
                 )
         }

@@ -116,6 +116,7 @@ The script returns structured exit codes for Task Scheduler visibility:
 | 6 | Installation failed |
 | 7 | Rollback was performed |
 | 8 | Health check failed |
+| 9 | Rollback failed: Jellyfin may be down, check it manually |
 | 99 | Unhandled error |
 
 ## Service Setup
